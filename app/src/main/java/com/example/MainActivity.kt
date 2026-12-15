@@ -1,11 +1,19 @@
 package com.example
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Bundle
+import android.view.Display
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -13,14 +21,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.MonitorHeart
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SportsEsports
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.FiberManualRecord
 import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SportsEsports
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -34,14 +42,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -55,7 +67,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.GameTurboViewModel
-import com.example.ui.screens.ArenaScreen
+import com.example.ui.screens.RecorderScreen
 import com.example.ui.screens.SpaceScreen
 import com.example.ui.screens.TelemetryScreen
 import com.example.ui.screens.TuningScreen
@@ -63,6 +75,7 @@ import com.example.ui.theme.GameTurboTheme
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianSurface
 import kotlinx.serialization.Serializable
+import kotlin.math.roundToInt
 
 @Serializable
 sealed interface TurboRoute {
@@ -73,10 +86,10 @@ sealed interface TurboRoute {
     data object Telemetry : TurboRoute
 
     @Serializable
-    data object Tuning : TurboRoute
+    data object Recorder : TurboRoute
 
     @Serializable
-    data object Arena : TurboRoute
+    data object Settings : TurboRoute
 }
 
 private data class NavDestinationItem(
@@ -88,16 +101,25 @@ private data class NavDestinationItem(
 )
 
 class MainActivity : ComponentActivity() {
+
+    private var requestedTabState by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedTabState = intent?.getStringExtra(EXTRA_OPEN_TAB)
+
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(ObsidianBg.toArgb()),
             navigationBarStyle = SystemBarStyle.dark(ObsidianSurface.toArgb())
         )
         setContent {
-            GameTurboTheme {
+            val sharedViewModel: GameTurboViewModel = viewModel()
+            val rootState by sharedViewModel.uiState.collectAsStateWithLifecycle()
+            GameTurboTheme(performanceMode = rootState.globalSettings.performanceModeEnabled) {
                 GameTurboApp(
-                    onApplyWindowSettings = { keepAwake, useBrightnessOverride, brightness ->
+                    requestedTab = requestedTabState,
+                    onConsumedRequestedTab = { requestedTabState = null },
+                    onApplyWindowSettings = { keepAwake, useBrightnessOverride, brightness, targetFps ->
                         if (keepAwake) {
                             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         } else {
@@ -109,23 +131,78 @@ class MainActivity : ComponentActivity() {
                         } else {
                             WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                         }
+                        if (targetFps > 0) {
+                            val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
+                            val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
+                            val matchingMode = display?.supportedModes?.firstOrNull {
+                                it.refreshRate.roundToInt() == targetFps
+                            }
+                            if (matchingMode != null) {
+                                lp.preferredDisplayModeId = matchingMode.modeId
+                            }
+                        } else {
+                            lp.preferredDisplayModeId = 0
+                        }
                         window.attributes = lp
-                    }
+                    },
+                    viewModel = sharedViewModel
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        requestedTabState = intent.getStringExtra(EXTRA_OPEN_TAB)
+    }
+
+    companion object {
+        const val EXTRA_OPEN_TAB = "extra_open_tab"
     }
 }
 
 @Composable
 private fun GameTurboApp(
-    onApplyWindowSettings: (Boolean, Boolean, Float) -> Unit,
-    viewModel: GameTurboViewModel = viewModel()
+    requestedTab: String?,
+    onConsumedRequestedTab: () -> Unit,
+    onApplyWindowSettings: (Boolean, Boolean, Float, Int) -> Unit,
+    viewModel: GameTurboViewModel
 ) {
+    val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        viewModel.startMonitorService()
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.refreshSystemControlState()
+        if (!granted) {
+            // Surface helpful hint via Snackbar
+        }
+    }
+
+    val startMonitorWithPermissionCheck: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            viewModel.startMonitorService()
+        }
+    }
+
+    val requestMicPermission: () -> Unit = {
+        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -137,11 +214,15 @@ private fun GameTurboApp(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(state.globalSettings) {
+    LaunchedEffect(state.globalSettings, state.telemetry.supportedRefreshRates) {
+        val maxHz = state.telemetry.supportedRefreshRates.maxOrNull() ?: 60
+        val effectiveKeepAwake = state.globalSettings.keepScreenOnInApp || state.globalSettings.performanceModeEnabled
+        val effectiveFps = if (state.globalSettings.performanceModeEnabled) maxHz else state.globalSettings.targetFpsLock
         onApplyWindowSettings(
-            state.globalSettings.keepScreenOnInApp,
+            effectiveKeepAwake,
             state.globalSettings.useWindowBrightnessOverride,
-            state.globalSettings.windowBrightness
+            state.globalSettings.windowBrightness,
+            effectiveFps
         )
     }
 
@@ -168,18 +249,18 @@ private fun GameTurboApp(
                 testTag = "nav_telemetry"
             ),
             NavDestinationItem(
-                route = TurboRoute.Tuning,
-                labelRes = R.string.nav_tuning,
-                selectedIcon = Icons.Filled.Tune,
-                unselectedIcon = Icons.Outlined.Tune,
-                testTag = "nav_tuning"
+                route = TurboRoute.Recorder,
+                labelRes = R.string.nav_recorder,
+                selectedIcon = Icons.Filled.FiberManualRecord,
+                unselectedIcon = Icons.Outlined.FiberManualRecord,
+                testTag = "nav_recorder"
             ),
             NavDestinationItem(
-                route = TurboRoute.Arena,
-                labelRes = R.string.nav_arena,
-                selectedIcon = Icons.Filled.Bolt,
-                unselectedIcon = Icons.Outlined.Bolt,
-                testTag = "nav_arena"
+                route = TurboRoute.Settings,
+                labelRes = R.string.nav_settings,
+                selectedIcon = Icons.Filled.Settings,
+                unselectedIcon = Icons.Outlined.Settings,
+                testTag = "nav_settings"
             )
         )
     }
@@ -194,6 +275,23 @@ private fun GameTurboApp(
             }
             launchSingleTop = true
             restoreState = true
+        }
+    }
+
+    LaunchedEffect(requestedTab) {
+        when (requestedTab) {
+            "settings" -> {
+                navigateTo(TurboRoute.Settings)
+                onConsumedRequestedTab()
+            }
+            "recorder" -> {
+                navigateTo(TurboRoute.Recorder)
+                onConsumedRequestedTab()
+            }
+            "telemetry" -> {
+                navigateTo(TurboRoute.Telemetry)
+                onConsumedRequestedTab()
+            }
         }
     }
 
@@ -266,10 +364,18 @@ private fun GameTurboApp(
                         SpaceScreen(
                             state = state,
                             onLaunchGame = viewModel::launchGameWithTurbo,
+                            onLaunchAnyApp = viewModel::launchAnyInstalledApp,
                             onTogglePinApp = viewModel::togglePinApp,
                             onSaveGameProfile = viewModel::saveGameProfile,
                             onSelectGlobalMode = viewModel::selectGlobalMode,
-                            onRefreshApps = viewModel::refreshInstalledApps
+                            onTogglePerformanceMode = viewModel::togglePerformanceMode,
+                            onRefreshApps = viewModel::refreshInstalledApps,
+                            onStartMonitor = startMonitorWithPermissionCheck,
+                            onStopMonitor = viewModel::stopMonitorService,
+                            onTogglePreviewOverlay = viewModel::togglePreviewOverlay,
+                            onOpenUsageAccessSettings = viewModel::openUsageAccessSettings,
+                            onOpenOverlaySettings = viewModel::openOverlaySettings,
+                            onCleanMemory = viewModel::cleanMemoryNow
                         )
                     }
                     composable<TurboRoute.Telemetry> {
@@ -278,22 +384,37 @@ private fun GameTurboApp(
                             onMeasurePing = viewModel::measurePing
                         )
                     }
-                    composable<TurboRoute.Tuning> {
+                    composable<TurboRoute.Recorder> {
+                        RecorderScreen(
+                            state = state,
+                            onToggleScreenRecord = viewModel::toggleScreenRecording,
+                            onToggleRecordPause = viewModel::toggleRecordPause,
+                            onToggleRecordMicMute = viewModel::toggleRecordMicMute,
+                            onUpdateRecordingSettings = viewModel::updateRecordingSettings,
+                            onDeleteRecording = viewModel::deleteRecording,
+                            onSelectVoicePreset = viewModel::selectVoicePreset,
+                            onToggleVoiceMonitor = viewModel::toggleVoiceMonitor,
+                            onToggleVoiceClipRecord = viewModel::toggleVoiceClipRecording,
+                            onRequestMicPermission = requestMicPermission
+                        )
+                    }
+                    composable<TurboRoute.Settings> {
                         TuningScreen(
                             state = state,
                             onSelectMode = viewModel::selectGlobalMode,
+                            onTogglePerformanceMode = viewModel::togglePerformanceMode,
+                            onSetTargetFpsLock = viewModel::setTargetFpsLock,
                             onSetDndEnabled = viewModel::setDndEnabled,
                             onOpenDndSettings = viewModel::openDndAccessSettings,
+                            onOpenUsageAccess = viewModel::openUsageAccessSettings,
+                            onOpenOverlaySettings = viewModel::openOverlaySettings,
+                            onRequestMicPermission = requestMicPermission,
                             onSetMediaVolume = viewModel::setMediaVolumePercent,
+                            onSetSidebarEdge = viewModel::setSidebarEdge,
+                            onToggleSidebarQuickApp = viewModel::toggleSidebarQuickApp,
+                            onMoveSidebarQuickApp = viewModel::moveSidebarQuickApp,
+                            onCleanMemory = viewModel::cleanMemoryNow,
                             onUpdateGlobalSettings = viewModel::updateGlobalSettings
-                        )
-                    }
-                    composable<TurboRoute.Arena> {
-                        ArenaScreen(
-                            state = state,
-                            onRecordReaction = viewModel::recordReactionAttempt,
-                            onUpdatePeakTouchHz = viewModel::updatePeakTouchHz,
-                            onClearStats = viewModel::clearArenaStats
                         )
                     }
                 }

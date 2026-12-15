@@ -6,6 +6,8 @@ import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -27,7 +29,12 @@ val TextPrimary = Color(0xFFF2F6FC)
 val TextSecondary = Color(0xFF94A3B8)
 val OutlineSubtle = Color(0xFF283449)
 
-private val GameTurboColorScheme = darkColorScheme(
+val LocalTurboAccent = staticCompositionLocalOf { ElectricCyan }
+
+val MaterialTheme.turboAccent: Color
+    @Composable get() = LocalTurboAccent.current
+
+private val StandardColorScheme = darkColorScheme(
     primary = ElectricCyan,
     onPrimary = Color(0xFF002026),
     primaryContainer = Color(0xFF003B47),
@@ -48,6 +55,31 @@ private val GameTurboColorScheme = darkColorScheme(
     surfaceContainer = ObsidianSurfaceElevated,
     surfaceContainerHigh = ObsidianSurfaceHighest,
     outline = OutlineSubtle,
+    error = CrimsonAlert,
+    onError = Color(0xFF330008)
+)
+
+private val PerformanceRedColorScheme = darkColorScheme(
+    primary = CrimsonAlert,
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFF4A0E1B),
+    onPrimaryContainer = Color(0xFFFFD9DF),
+    secondary = AmberAlert,
+    onSecondary = Color(0xFF2B1C00),
+    secondaryContainer = Color(0xFF3E181E),
+    onSecondaryContainer = Color(0xFFFFC1C9),
+    tertiary = AmberAlert,
+    onTertiary = Color(0xFF2B1C00),
+    background = Color(0xFF0F090C),
+    onBackground = TextPrimary,
+    surface = Color(0xFF170E13),
+    onSurface = TextPrimary,
+    surfaceVariant = Color(0xFF24141B),
+    onSurfaceVariant = TextSecondary,
+    surfaceContainerLow = Color(0xFF170E13),
+    surfaceContainer = Color(0xFF24141B),
+    surfaceContainerHigh = Color(0xFF321A24),
+    outline = Color(0xFF56232F),
     error = CrimsonAlert,
     onError = Color(0xFF330008)
 )
@@ -145,11 +177,18 @@ val GameTurboShapes = Shapes(
 )
 
 @Composable
-fun GameTurboTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = GameTurboColorScheme,
-        typography = GameTurboTypography,
-        shapes = GameTurboShapes,
-        content = content
-    )
+fun GameTurboTheme(
+    performanceMode: Boolean = false,
+    content: @Composable () -> Unit
+) {
+    val accent = if (performanceMode) CrimsonAlert else ElectricCyan
+    val scheme = if (performanceMode) PerformanceRedColorScheme else StandardColorScheme
+    CompositionLocalProvider(LocalTurboAccent provides accent) {
+        MaterialTheme(
+            colorScheme = scheme,
+            typography = GameTurboTypography,
+            shapes = GameTurboShapes,
+            content = content
+        )
+    }
 }

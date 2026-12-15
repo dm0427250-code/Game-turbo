@@ -1,18 +1,37 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.model.ArenaStats
+import com.example.data.model.CleanMemoryResult
 import com.example.data.model.DeviceTelemetry
 import com.example.data.model.GameProfile
 import com.example.data.model.GlobalTurboSettings
+import com.example.data.model.HardwareRecordingProfile
 import com.example.data.model.InstalledAppInfo
 import com.example.data.model.PingProbeState
+import com.example.data.model.RecordingFileItem
+import com.example.data.model.RecordingSettings
+import com.example.data.model.RecordingStatus
+import com.example.data.model.SidebarEdge
 import com.example.data.model.TurboProfileMode
+import com.example.data.model.TurboSessionStatus
+import com.example.data.model.VoicePreset
 import com.example.data.repository.TurboPreferencesRepository
+import com.example.data.system.HardwareCapabilityDetector
+import com.example.data.system.MemoryCleaner
 import com.example.data.system.SystemControlManager
 import com.example.data.system.SystemTelemetryMonitor
+import com.example.data.system.VoiceChangerEngine
+import com.example.data.system.VoiceEngineState
+import com.example.service.GameTurboOverlayService
+import com.example.service.GameTurboSessionState
+import com.example.service.ScreenRecordConsentActivity
+import com.example.service.ScreenRecordService
+import com.example.service.ScreenRecordState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,25 +52,44 @@ data class GameTurboUiState(
     val isLoadingApps: Boolean = true,
     val allLaunchableApps: List<InstalledAppInfo> = emptyList(),
     val pinnedGames: List<PinnedGameItem> = emptyList(),
+    val pinnedPackageNames: Set<String> = emptySet(),
+    val sidebarQuickApps: List<String> = emptyList(),
     val telemetry: DeviceTelemetry = DeviceTelemetry(),
     val pingState: PingProbeState = PingProbeState.Idle,
     val globalSettings: GlobalTurboSettings = GlobalTurboSettings(),
-    val arenaStats: ArenaStats = ArenaStats(),
+    val recordingSettings: RecordingSettings = RecordingSettings(),
+    val hardwareRecordingProfile: HardwareRecordingProfile? = null,
+    val recordingStatus: RecordingStatus = RecordingStatus(),
+    val savedRecordings: List<RecordingFileItem> = emptyList(),
+    val voiceState: VoiceEngineState = VoiceEngineState(),
+    val lastCleanResult: CleanMemoryResult? = null,
+    val isCleaningMemory: Boolean = false,
     val dndAccessGranted: Boolean = false,
     val dndCurrentlyActive: Boolean = false,
-    val mediaVolumePercent: Int = 70
+    val usageAccessGranted: Boolean = false,
+    val overlayPermissionGranted: Boolean = false,
+    val micPermissionGranted: Boolean = false,
+    val mediaVolumePercent: Int = 70,
+    val sessionStatus: TurboSessionStatus = TurboSessionStatus()
 )
 
 class GameTurboViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val appContext = application.applicationContext
     private val repository = TurboPreferencesRepository(application)
     private val telemetryMonitor = SystemTelemetryMonitor(application)
     private val controlManager = SystemControlManager(application)
+    private val capabilityDetector = HardwareCapabilityDetector(application)
+    private val memoryCleaner = MemoryCleaner(application)
 
     private val installedApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
     private val isLoadingApps = MutableStateFlow(true)
     private val telemetry = MutableStateFlow(telemetryMonitor.readSnapshot())
     private val pingState = MutableStateFlow<PingProbeState>(PingProbeState.Idle)
+    private val hardwareProfile = MutableStateFlow(capabilityDetector.detectRecordingProfile())
+    private val savedRecordings = MutableStateFlow<List<RecordingFileItem>>(emptyList())
+    private val lastCleanResult = MutableStateFlow<CleanMemoryResult?>(null)
+    private val isCleaningMemory = MutableStateFlow(false)
     private val systemControlState = MutableStateFlow(readSystemControlSnapshot())
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -61,8 +99,9 @@ class GameTurboViewModel(application: Application) : AndroidViewModel(applicatio
         isLoadingApps,
         installedApps,
         repository.pinnedPackagesFlow,
-        repository.gameProfilesFlow
-    ) { loading, apps, pinnedPackages, profiles ->
+        repository.gameProfilesFlow,
+        repository.sidebarQuickAppsFlow
+    ) { loading, apps, pinnedPackages, profiles, quickApps ->
         val pinnedItems = apps
             .filter { it.packageName in pinnedPackages }
             .map { app ->
@@ -73,7 +112,28 @@ class GameTurboViewModel(application: Application) : AndroidViewModel(applicatio
                 compareByDescending<PinnedGameItem> { it.profile.lastLaunchedMillis }
                     .thenBy { it.app.label.lowercase() }
             )
-        Triple(loading, apps, pinnedItems)
+        InventorySnapshot(loading, apps, pinnedItems, pinnedPackages, quickApps)
+    }
+
+    private val mediaAndCleanFlow = combine(
+        repository.recordingSettingsFlow,
+        hardwareProfile,
+        ScreenRecordState.status,
+        savedRecordings,
+        VoiceChangerEngine.state,
+        lastCleanResult,
+        isCleaningMemory
+    ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        MediaSnapshot(
+            recSettings = values[0] as RecordingSettings,
+            hwProfile = values[1] as HardwareRecordingProfile,
+            recStatus = values[2] as RecordingStatus,
+            savedList = values[3] as List<RecordingFileItem>,
+            voice = values[4] as VoiceEngineState,
+            cleanResult = values[5] as CleanMemoryResult?,
+            isCleaning = values[6] as Boolean
+        )
     }
 
     val uiState: StateFlow<GameTurboUiState> = combine(
@@ -81,28 +141,41 @@ class GameTurboViewModel(application: Application) : AndroidViewModel(applicatio
         telemetry,
         pingState,
         repository.globalSettingsFlow,
-        repository.arenaStatsFlow,
-        systemControlState
+        systemControlState,
+        GameTurboSessionState.status,
+        mediaAndCleanFlow
     ) { values ->
-        @Suppress("UNCHECKED_CAST")
-        val inventory = values[0] as Triple<Boolean, List<InstalledAppInfo>, List<PinnedGameItem>>
+        val inventory = values[0] as InventorySnapshot
         val deviceTelemetry = values[1] as DeviceTelemetry
         val ping = values[2] as PingProbeState
         val global = values[3] as GlobalTurboSettings
-        val arena = values[4] as ArenaStats
-        val sysState = values[5] as SystemControlSnapshot
+        val sysState = values[4] as SystemControlSnapshot
+        val session = values[5] as TurboSessionStatus
+        val media = values[6] as MediaSnapshot
 
         GameTurboUiState(
-            isLoadingApps = inventory.first,
-            allLaunchableApps = inventory.second,
-            pinnedGames = inventory.third,
+            isLoadingApps = inventory.isLoading,
+            allLaunchableApps = inventory.apps,
+            pinnedGames = inventory.pinnedItems,
+            pinnedPackageNames = inventory.pinnedPackages,
+            sidebarQuickApps = inventory.quickApps,
             telemetry = deviceTelemetry,
             pingState = ping,
             globalSettings = global,
-            arenaStats = arena,
+            recordingSettings = media.recSettings,
+            hardwareRecordingProfile = media.hwProfile,
+            recordingStatus = media.recStatus,
+            savedRecordings = media.savedList,
+            voiceState = media.voice,
+            lastCleanResult = media.cleanResult,
+            isCleaningMemory = media.isCleaning,
             dndAccessGranted = sysState.dndGranted,
             dndCurrentlyActive = sysState.dndActive,
-            mediaVolumePercent = sysState.mediaVolumePercent
+            usageAccessGranted = sysState.usageGranted,
+            overlayPermissionGranted = sysState.overlayGranted,
+            micPermissionGranted = sysState.micGranted,
+            mediaVolumePercent = sysState.mediaVolumePercent,
+            sessionStatus = session
         )
     }.stateIn(
         scope = viewModelScope,
@@ -112,6 +185,7 @@ class GameTurboViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         refreshInstalledApps()
+        refreshSavedRecordings()
         startTelemetryPolling()
     }
 
@@ -122,29 +196,51 @@ class GameTurboViewModel(application: Application) : AndroidViewModel(applicatio
             installedApps.value = apps
             val detectedGames = apps.filter { it.isGameCategory }.map { it.packageName }
             repository.ensureDefaultGamesPinned(detectedGames)
+            repository.ensureDefaultSidebarQuickApps(apps.take(6).map { it.packageName })
             isLoadingApps.value = false
+        }
+    }
+
+    fun refreshSavedRecordings() {
+        viewModelScope.launch {
+            savedRecordings.value = ScreenRecordState.loadSavedRecordings(appContext)
         }
     }
 
     fun refreshSystemControlState() {
         systemControlState.value = readSystemControlSnapshot()
         telemetry.value = telemetryMonitor.readSnapshot()
+        hardwareProfile.value = capabilityDetector.detectRecordingProfile()
+        refreshSavedRecordings()
     }
 
     private fun startTelemetryPolling() {
         viewModelScope.launch {
+            var prevRecording = false
             while (isActive) {
                 telemetry.value = telemetryMonitor.readSnapshot()
                 systemControlState.value = readSystemControlSnapshot()
+                val recNow = ScreenRecordState.status.value.isRecording
+                if (prevRecording && !recNow) {
+                    refreshSavedRecordings()
+                }
+                prevRecording = recNow
                 delay(1500L)
             }
         }
     }
 
     private fun readSystemControlSnapshot(): SystemControlSnapshot {
+        val micGranted = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
         return SystemControlSnapshot(
             dndGranted = controlManager.isDndAccessGranted(),
             dndActive = controlManager.isDndEnabled(),
+            usageGranted = controlManager.isUsageStatsGranted(),
+            overlayGranted = controlManager.isOverlayPermissionGranted(),
+            micGranted = micGranted,
             mediaVolumePercent = controlManager.getMediaVolumePercent()
         )
     }
@@ -158,7 +254,7 @@ class GameTurboViewModel(application: Application) : AndroidViewModel(applicatio
     fun saveGameProfile(profile: GameProfile) {
         viewModelScope.launch {
             repository.saveGameProfile(profile)
-            _events.tryEmit("Saved profile for ${profile.profileMode.title} mode")
+            _events.tryEmit("Saved ${profile.profileMode.title} profile")
         }
     }
 
@@ -166,42 +262,106 @@ class GameTurboViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             val global = uiState.value.globalSettings
             val profile = item.profile
-            var appliedNotes = mutableListOf<String>()
 
             if (global.autoApplyProfileOnLaunch) {
                 controlManager.setMediaVolumePercent(profile.mediaVolumePercent)
-                appliedNotes.add("Audio ${profile.mediaVolumePercent}%")
-
-                if (profile.enableDndOnLaunch) {
-                    if (controlManager.isDndAccessGranted()) {
-                        controlManager.setDndEnabled(true)
-                        appliedNotes.add("Focus DND On")
-                    } else {
-                        appliedNotes.add("DND skipped (permission not granted)")
-                    }
+                if (profile.enableDndOnLaunch && controlManager.isDndAccessGranted()) {
+                    controlManager.setDndEnabled(true)
                 }
             }
+
+            if (global.autoCleanOnGameLaunch) {
+                memoryCleaner.cleanMemoryAndCache(protectedPackages = setOf(item.app.packageName))
+            }
+
+            GameTurboOverlayService.notifyGameLaunched(
+                context = appContext,
+                packageName = item.app.packageName,
+                label = item.app.label
+            )
 
             repository.recordGameLaunch(item.app.packageName)
             systemControlState.value = readSystemControlSnapshot()
 
             val launched = controlManager.launchInstalledApp(item.app.packageName)
-            if (launched) {
-                val summary = if (appliedNotes.isEmpty()) "" else " (${appliedNotes.joinToString(", ")})"
-                _events.tryEmit("Launched ${item.app.label}$summary")
-            } else {
+            if (!launched) {
                 _events.tryEmit("Unable to launch ${item.app.label}")
+            }
+        }
+    }
+
+    fun launchAnyInstalledApp(app: InstalledAppInfo) {
+        viewModelScope.launch {
+            val existing = uiState.value.pinnedGames.find { it.app.packageName == app.packageName }
+            if (existing != null) {
+                launchGameWithTurbo(existing)
+            } else {
+                val launched = controlManager.launchInstalledApp(app.packageName)
+                _events.tryEmit(if (launched) "Launched ${app.label}" else "Unable to launch ${app.label}")
+            }
+        }
+    }
+
+    fun cleanMemoryNow() {
+        if (isCleaningMemory.value) return
+        viewModelScope.launch {
+            isCleaningMemory.value = true
+            val activePkg = uiState.value.sessionStatus.detectedPackageName
+            val protected = activePkg?.let { setOf(it) } ?: emptySet()
+            val result = memoryCleaner.cleanMemoryAndCache(protectedPackages = protected)
+            lastCleanResult.value = result
+            telemetry.value = telemetryMonitor.readSnapshot()
+            isCleaningMemory.value = false
+            _events.tryEmit(
+                "Cleaned ${result.clearedCacheKb} KB cache • ${result.freedRamMb} MB RAM freed"
+            )
+        }
+    }
+
+    fun startMonitorService() {
+        GameTurboOverlayService.sendAction(appContext, GameTurboOverlayService.ACTION_START_MONITOR)
+        _events.tryEmit("Game Turbo detector active")
+    }
+
+    fun stopMonitorService() {
+        GameTurboOverlayService.sendAction(appContext, GameTurboOverlayService.ACTION_STOP_MONITOR)
+        _events.tryEmit("Game Turbo detector stopped")
+    }
+
+    fun togglePreviewOverlay() {
+        if (!controlManager.isOverlayPermissionGranted()) {
+            controlManager.openOverlayPermissionSettings()
+            _events.tryEmit("Grant Display Over Other Apps to use the floating edge bar")
+            return
+        }
+        val active = uiState.value.sessionStatus.previewOverlayActive
+        val action = if (active) {
+            GameTurboOverlayService.ACTION_HIDE_PREVIEW
+        } else {
+            GameTurboOverlayService.ACTION_SHOW_PREVIEW
+        }
+        GameTurboOverlayService.sendAction(appContext, action)
+    }
+
+    fun setSidebarEdge(edge: SidebarEdge) {
+        viewModelScope.launch {
+            repository.updateGlobalSettings { it.copy(sidebarEdge = edge) }
+            if (uiState.value.sessionStatus.serviceRunning) {
+                GameTurboOverlayService.sendAction(appContext, GameTurboOverlayService.ACTION_REFRESH_EDGE)
             }
         }
     }
 
     fun selectGlobalMode(mode: TurboProfileMode) {
         viewModelScope.launch {
+            val supportedMax = uiState.value.telemetry.displayRefreshHz
+            val lockedFps = minOf(mode.preferredFps, supportedMax).coerceAtLeast(60)
             repository.updateGlobalSettings { current ->
                 current.copy(
                     activeMode = mode,
                     keepScreenOnInApp = mode.defaultKeepAwake,
-                    windowBrightness = mode.defaultBrightnessBoost
+                    windowBrightness = mode.defaultBrightnessBoost,
+                    targetFpsLock = lockedFps
                 )
             }
             controlManager.setMediaVolumePercent(mode.defaultVolumePercent)
@@ -209,7 +369,65 @@ class GameTurboViewModel(application: Application) : AndroidViewModel(applicatio
                 controlManager.setDndEnabled(mode.defaultDnd)
             }
             systemControlState.value = readSystemControlSnapshot()
-            _events.tryEmit("${mode.title} preset applied")
+            _events.tryEmit("${mode.title} mode ($lockedFps FPS target) applied")
+        }
+    }
+
+    fun setTargetFpsLock(fps: Int) {
+        viewModelScope.launch {
+            repository.updateGlobalSettings { it.copy(targetFpsLock = fps) }
+            _events.tryEmit(if (fps == 0) "FPS Target: Auto" else "FPS Stability Target: $fps FPS")
+        }
+    }
+
+    fun togglePerformanceMode() {
+        viewModelScope.launch {
+            val current = uiState.value.globalSettings
+            val enable = !current.performanceModeEnabled
+            val maxHz = uiState.value.telemetry.supportedRefreshRates.maxOrNull() ?: 60
+            repository.updateGlobalSettings { settings ->
+                if (enable) {
+                    settings.copy(
+                        performanceModeEnabled = true,
+                        activeMode = TurboProfileMode.ESPORTS,
+                        targetFpsLock = maxHz,
+                        keepScreenOnInApp = true
+                    )
+                } else {
+                    settings.copy(
+                        performanceModeEnabled = false,
+                        activeMode = TurboProfileMode.BALANCED,
+                        targetFpsLock = minOf(60, maxHz)
+                    )
+                }
+            }
+            if (enable) {
+                val activePkg = uiState.value.sessionStatus.detectedPackageName
+                val protected = activePkg?.let { setOf(it) } ?: emptySet()
+                memoryCleaner.cleanMemoryAndCache(protectedPackages = protected)
+                telemetry.value = telemetryMonitor.readSnapshot()
+                _events.tryEmit("Performance Mode ON ($maxHz Hz) • Higher battery drain & heat expected")
+            } else {
+                _events.tryEmit("Performance Mode OFF • Balanced power mode restored")
+            }
+        }
+    }
+
+    fun toggleSidebarQuickApp(packageName: String) {
+        viewModelScope.launch {
+            val currentCount = uiState.value.sidebarQuickApps.size
+            val alreadyAdded = packageName in uiState.value.sidebarQuickApps
+            if (!alreadyAdded && currentCount >= TurboPreferencesRepository.MAX_SIDEBAR_QUICK_APPS) {
+                _events.tryEmit("Sidebar limit reached (${TurboPreferencesRepository.MAX_SIDEBAR_QUICK_APPS} apps max)")
+                return@launch
+            }
+            repository.toggleSidebarQuickApp(packageName)
+        }
+    }
+
+    fun moveSidebarQuickApp(packageName: String, delta: Int) {
+        viewModelScope.launch {
+            repository.moveSidebarQuickApp(packageName, delta)
         }
     }
 
@@ -226,6 +444,14 @@ class GameTurboViewModel(application: Application) : AndroidViewModel(applicatio
         controlManager.openDndAccessSettings()
     }
 
+    fun openUsageAccessSettings() {
+        controlManager.openUsageAccessSettings()
+    }
+
+    fun openOverlaySettings() {
+        controlManager.openOverlayPermissionSettings()
+    }
+
     fun setMediaVolumePercent(percent: Int) {
         controlManager.setMediaVolumePercent(percent)
         systemControlState.value = readSystemControlSnapshot()
@@ -237,6 +463,69 @@ class GameTurboViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun updateRecordingSettings(transform: (RecordingSettings) -> RecordingSettings) {
+        viewModelScope.launch {
+            repository.updateRecordingSettings(transform)
+        }
+    }
+
+    fun toggleScreenRecording() {
+        if (ScreenRecordState.status.value.isRecording) {
+            ScreenRecordService.stopRecording(appContext)
+            refreshSavedRecordings()
+        } else {
+            ScreenRecordConsentActivity.launch(appContext)
+        }
+    }
+
+    fun toggleRecordPause() {
+        if (ScreenRecordState.status.value.isRecording) {
+            ScreenRecordService.togglePause(appContext)
+        }
+    }
+
+    fun toggleRecordMicMute() {
+        if (ScreenRecordState.status.value.isRecording) {
+            ScreenRecordService.toggleMic(appContext)
+        }
+    }
+
+    fun deleteRecording(uriString: String) {
+        viewModelScope.launch {
+            val deleted = ScreenRecordState.deleteRecording(appContext, uriString)
+            if (deleted) {
+                refreshSavedRecordings()
+                _events.tryEmit("Recording deleted")
+            }
+        }
+    }
+
+    fun selectVoicePreset(preset: VoicePreset) {
+        VoiceChangerEngine.setPreset(preset)
+        viewModelScope.launch {
+            repository.updateGlobalSettings { it.copy(voicePreset = preset) }
+        }
+    }
+
+    fun toggleVoiceMonitor() {
+        val current = VoiceChangerEngine.state.value
+        if (current.isMonitorActive) {
+            VoiceChangerEngine.stopAndSaveIfRecording(appContext)
+        } else {
+            VoiceChangerEngine.startVoiceMonitor(appContext, recordClip = false)
+        }
+    }
+
+    fun toggleVoiceClipRecording() {
+        val current = VoiceChangerEngine.state.value
+        if (current.isRecordingClip) {
+            VoiceChangerEngine.stopAndSaveIfRecording(appContext)
+            _events.tryEmit("Voice clip saved to Music/GameTurbo")
+        } else {
+            VoiceChangerEngine.startVoiceMonitor(appContext, recordClip = true)
+        }
+    }
+
     fun measurePing() {
         viewModelScope.launch {
             pingState.value = PingProbeState.Measuring
@@ -245,28 +534,30 @@ class GameTurboViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun recordReactionAttempt(reactionMs: Int) {
-        viewModelScope.launch {
-            repository.recordReactionAttempt(reactionMs)
-        }
-    }
+    private data class InventorySnapshot(
+        val isLoading: Boolean,
+        val apps: List<InstalledAppInfo>,
+        val pinnedItems: List<PinnedGameItem>,
+        val pinnedPackages: Set<String>,
+        val quickApps: List<String>
+    )
 
-    fun updatePeakTouchHz(hz: Int) {
-        viewModelScope.launch {
-            repository.updatePeakTouchHz(hz)
-        }
-    }
-
-    fun clearArenaStats() {
-        viewModelScope.launch {
-            repository.clearArenaStats()
-            _events.tryEmit("Arena records cleared")
-        }
-    }
+    private data class MediaSnapshot(
+        val recSettings: RecordingSettings,
+        val hwProfile: HardwareRecordingProfile,
+        val recStatus: RecordingStatus,
+        val savedList: List<RecordingFileItem>,
+        val voice: VoiceEngineState,
+        val cleanResult: CleanMemoryResult?,
+        val isCleaning: Boolean
+    )
 
     private data class SystemControlSnapshot(
         val dndGranted: Boolean,
         val dndActive: Boolean,
+        val usageGranted: Boolean,
+        val overlayGranted: Boolean,
+        val micGranted: Boolean,
         val mediaVolumePercent: Int
     )
 }

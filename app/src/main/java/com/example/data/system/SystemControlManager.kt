@@ -1,9 +1,15 @@
 package com.example.data.system
 
+import android.app.ActivityOptions
+import android.app.AppOpsManager
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Rect
 import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
+import android.os.Process
 import android.provider.Settings
 import kotlin.math.roundToInt
 
@@ -41,6 +47,49 @@ class SystemControlManager(private val context: Context) {
         runCatching { context.startActivity(intent) }
     }
 
+    fun isUsageStatsGranted(): Boolean {
+        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                context.packageName
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            appOps.checkOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                context.packageName
+            )
+        }
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    fun openUsageAccessSettings() {
+        val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+            data = Uri.parse("package:${context.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val fallbackIntent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+            .onFailure { runCatching { context.startActivity(fallbackIntent) } }
+    }
+
+    fun isOverlayPermissionGranted(): Boolean = Settings.canDrawOverlays(context)
+
+    fun openOverlayPermissionSettings() {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
     fun getMediaVolumePercent(): Int {
         val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         if (max <= 0) return 0
@@ -64,5 +113,38 @@ class SystemControlManager(private val context: Context) {
             context.startActivity(launchIntent)
             true
         }.getOrDefault(false)
+    }
+
+    /**
+     * Launches an app requesting compact freeform / multi-window bounds so users can keep
+     * messaging or utility apps open alongside a running game.
+     */
+    fun launchAppInMiniWindow(packageName: String): Boolean {
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return false
+        launchIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
+                Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT
+        )
+
+        val metrics = context.resources.displayMetrics
+        val w = metrics.widthPixels
+        val h = metrics.heightPixels
+        val miniWidth = (w * 0.62f).toInt().coerceAtLeast(360)
+        val miniHeight = (h * 0.56f).toInt().coerceAtLeast(420)
+        val left = ((w - miniWidth) / 2).coerceAtLeast(24)
+        val top = ((h - miniHeight) / 2).coerceAtLeast(80)
+        val bounds = Rect(left, top, left + miniWidth, top + miniHeight)
+
+        val options = ActivityOptions.makeBasic().apply {
+            setLaunchBounds(bounds)
+        }
+
+        return runCatching {
+            context.startActivity(launchIntent, options.toBundle())
+            true
+        }.getOrElse {
+            launchInstalledApp(packageName)
+        }
     }
 }

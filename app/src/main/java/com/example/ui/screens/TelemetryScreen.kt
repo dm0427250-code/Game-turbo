@@ -53,12 +53,13 @@ import com.example.R
 import com.example.data.model.PingProbeState
 import com.example.data.model.ThermalSeverity
 import com.example.ui.GameTurboUiState
+import com.example.ui.components.SpeedometerFpsGauge
 import com.example.ui.theme.AmberAlert
 import com.example.ui.theme.CrimsonAlert
-import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.TurboEmerald
+import com.example.ui.theme.turboAccent
 import java.util.Locale
 
 @Composable
@@ -128,32 +129,48 @@ fun TelemetryScreen(
                 }
             }
 
-            // Live FPS & Display Card
+            // Live FPS Speedometer & Display Card
             item {
+                val perfOn = state.globalSettings.performanceModeEnabled
+                val accent = MaterialTheme.turboAccent
+                val maxScale = telemetry.supportedRefreshRates.maxOrNull() ?: telemetry.displayRefreshHz
                 MetricCard(
                     icon = Icons.Default.Speed,
-                    title = "Display & Frame Pacing",
-                    accent = TurboEmerald,
+                    title = "FPS Tachometer & Frame Pacing",
+                    accent = if (perfOn) CrimsonAlert else TurboEmerald,
                     badge = "${telemetry.displayRefreshHz} Hz Panel"
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        StatPill(
-                            label = "UI FRAME RATE",
-                            value = "$liveFps FPS",
-                            valueColor = TurboEmerald,
-                            modifier = Modifier.weight(1f)
+                        SpeedometerFpsGauge(
+                            currentFps = liveFps,
+                            maxScaleFps = maxScale,
+                            performanceMode = perfOn,
+                            subtitle = "LIVE FPS",
+                            size = 148.dp
                         )
-                        StatPill(
-                            label = "FRAME TIME",
-                            value = String.format(Locale.US, "%.1f ms", avgFrameMs),
-                            valueColor = ElectricCyan,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            StatPill(
+                                label = "FRAME TIME",
+                                value = String.format(Locale.US, "%.1f ms", avgFrameMs),
+                                valueColor = accent,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            StatPill(
+                                label = "TARGET LOCK",
+                                value = if (perfOn) "${maxScale} Hz MAX" else if (state.globalSettings.targetFpsLock > 0) "${state.globalSettings.targetFpsLock} Hz" else "Auto",
+                                valueColor = if (perfOn) CrimsonAlert else TurboEmerald,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(10.dp))
                     Text(
                         text = "Supported display modes: ${telemetry.supportedRefreshRates.joinToString(" / ") { "${it}Hz" }}",
                         style = MaterialTheme.typography.bodyMedium,
@@ -164,8 +181,9 @@ fun TelemetryScreen(
 
             // Memory Card
             item {
+                val accent = MaterialTheme.turboAccent
                 val ramPercent = (telemetry.ramUsageFraction * 100).toInt()
-                val ramAccent = if (telemetry.isLowMemory || ramPercent > 88) CrimsonAlert else ElectricCyan
+                val ramAccent = if (state.globalSettings.performanceModeEnabled || telemetry.isLowMemory || ramPercent > 88) CrimsonAlert else accent
                 MetricCard(
                     icon = Icons.Default.Memory,
                     title = "System Memory (RAM)",
@@ -225,7 +243,7 @@ fun TelemetryScreen(
                         StatPill(
                             label = "BATTERY",
                             value = "${telemetry.batteryPercent}% (${telemetry.chargingSource})",
-                            valueColor = ElectricCyan,
+                            valueColor = MaterialTheme.turboAccent,
                             modifier = Modifier.weight(1f)
                         )
                         StatPill(
@@ -265,10 +283,11 @@ fun TelemetryScreen(
 
             // Network & Real TCP Ping Probe Card
             item {
+                val accent = MaterialTheme.turboAccent
                 MetricCard(
                     icon = Icons.Default.NetworkCheck,
                     title = "Network & Latency Probe",
-                    accent = ElectricCyan,
+                    accent = accent,
                     badge = telemetry.networkType
                 ) {
                     Row(
@@ -278,7 +297,7 @@ fun TelemetryScreen(
                         StatPill(
                             label = "DOWNLINK CAP",
                             value = if (telemetry.downstreamMbps > 0) "${telemetry.downstreamMbps} Mbps" else "N/A",
-                            valueColor = ElectricCyan,
+                            valueColor = accent,
                             modifier = Modifier.weight(1f)
                         )
                         StatPill(
@@ -354,15 +373,16 @@ fun TelemetryScreen(
 
             // Internal Storage Card
             item {
+                val accent = MaterialTheme.turboAccent
                 MetricCard(
                     icon = Icons.Default.Storage,
                     title = "Internal Storage",
-                    accent = ElectricCyan,
+                    accent = accent,
                     badge = String.format(Locale.US, "%.1f / %.1f GB", telemetry.storageUsedGb, telemetry.storageTotalGb)
                 ) {
                     LinearProgressIndicator(
                         progress = { telemetry.storageUsageFraction },
-                        color = ElectricCyan,
+                        color = accent,
                         trackColor = ObsidianSurface,
                         strokeCap = StrokeCap.Round,
                         modifier = Modifier

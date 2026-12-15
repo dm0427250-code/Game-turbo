@@ -7,9 +7,9 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.data.model.ArenaStats
 import com.example.data.model.GameProfile
 import com.example.data.model.GlobalTurboSettings
+import com.example.data.model.RecordingSettings
 import com.example.data.model.TurboProfileMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -29,7 +29,8 @@ class TurboPreferencesRepository(private val context: Context) {
         val PINNED_PACKAGES = stringSetPreferencesKey("pinned_packages")
         val GAME_PROFILES_JSON = stringPreferencesKey("game_profiles_json")
         val GLOBAL_SETTINGS_JSON = stringPreferencesKey("global_settings_json")
-        val ARENA_STATS_JSON = stringPreferencesKey("arena_stats_json")
+        val RECORDING_SETTINGS_JSON = stringPreferencesKey("recording_settings_json")
+        val SIDEBAR_QUICK_APPS_JSON = stringPreferencesKey("sidebar_quick_apps_json")
     }
 
     val pinnedPackagesFlow: Flow<Set<String>> = context.turboDataStore.data.map { prefs ->
@@ -46,9 +47,14 @@ class TurboPreferencesRepository(private val context: Context) {
         runCatching { json.decodeFromString<GlobalTurboSettings>(raw) }.getOrDefault(GlobalTurboSettings())
     }
 
-    val arenaStatsFlow: Flow<ArenaStats> = context.turboDataStore.data.map { prefs ->
-        val raw = prefs[Keys.ARENA_STATS_JSON] ?: return@map ArenaStats()
-        runCatching { json.decodeFromString<ArenaStats>(raw) }.getOrDefault(ArenaStats())
+    val recordingSettingsFlow: Flow<RecordingSettings> = context.turboDataStore.data.map { prefs ->
+        val raw = prefs[Keys.RECORDING_SETTINGS_JSON] ?: return@map RecordingSettings()
+        runCatching { json.decodeFromString<RecordingSettings>(raw) }.getOrDefault(RecordingSettings())
+    }
+
+    val sidebarQuickAppsFlow: Flow<List<String>> = context.turboDataStore.data.map { prefs ->
+        val raw = prefs[Keys.SIDEBAR_QUICK_APPS_JSON] ?: return@map emptyList()
+        runCatching { json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
     }
 
     suspend fun setAppPinned(packageName: String, pinned: Boolean) {
@@ -91,6 +97,71 @@ class TurboPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun ensureDefaultSidebarQuickApps(defaultPackages: List<String>) {
+        if (defaultPackages.isEmpty()) return
+        context.turboDataStore.edit { prefs ->
+            if (prefs[Keys.SIDEBAR_QUICK_APPS_JSON] == null) {
+                val initial = defaultPackages.distinct().take(MAX_SIDEBAR_QUICK_APPS)
+                prefs[Keys.SIDEBAR_QUICK_APPS_JSON] = json.encodeToString(initial)
+            }
+        }
+    }
+
+    suspend fun toggleSidebarQuickApp(packageName: String): Boolean {
+        var added = false
+        context.turboDataStore.edit { prefs ->
+            val current = prefs[Keys.SIDEBAR_QUICK_APPS_JSON]?.let {
+                runCatching { json.decodeFromString<List<String>>(it) }.getOrNull()
+            }?.toMutableList() ?: mutableListOf()
+
+            if (packageName in current) {
+                current.remove(packageName)
+                added = false
+            } else if (current.size < MAX_SIDEBAR_QUICK_APPS) {
+                current.add(packageName)
+                added = true
+            }
+            prefs[Keys.SIDEBAR_QUICK_APPS_JSON] = json.encodeToString(current)
+        }
+        return added
+    }
+
+    suspend fun setSidebarQuickApps(packages: List<String>) {
+        context.turboDataStore.edit { prefs ->
+            prefs[Keys.SIDEBAR_QUICK_APPS_JSON] = json.encodeToString(
+                packages.distinct().take(MAX_SIDEBAR_QUICK_APPS)
+            )
+        }
+    }
+
+    suspend fun moveSidebarQuickApp(packageName: String, delta: Int) {
+        context.turboDataStore.edit { prefs ->
+            val current = prefs[Keys.SIDEBAR_QUICK_APPS_JSON]?.let {
+                runCatching { json.decodeFromString<List<String>>(it) }.getOrNull()
+            }?.toMutableList() ?: return@edit
+            val idx = current.indexOf(packageName)
+            if (idx < 0) return@edit
+            val targetIdx = (idx + delta).coerceIn(0, current.lastIndex)
+            if (idx != targetIdx) {
+                val moved = current.removeAt(idx)
+                current.add(targetIdx, moved)
+                prefs[Keys.SIDEBAR_QUICK_APPS_JSON] = json.encodeToString(current)
+            }
+        }
+    }
+
+    suspend fun reorderSidebarQuickApps(fromIndex: Int, toIndex: Int) {
+        context.turboDataStore.edit { prefs ->
+            val current = prefs[Keys.SIDEBAR_QUICK_APPS_JSON]?.let {
+                runCatching { json.decodeFromString<List<String>>(it) }.getOrNull()
+            }?.toMutableList() ?: return@edit
+            if (fromIndex !in current.indices || toIndex !in current.indices || fromIndex == toIndex) return@edit
+            val item = current.removeAt(fromIndex)
+            current.add(toIndex, item)
+            prefs[Keys.SIDEBAR_QUICK_APPS_JSON] = json.encodeToString(current)
+        }
+    }
+
     suspend fun saveGameProfile(profile: GameProfile) {
         context.turboDataStore.edit { prefs ->
             val profiles = decodeProfiles(prefs[Keys.GAME_PROFILES_JSON]).toMutableMap()
@@ -120,44 +191,21 @@ class TurboPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun recordReactionAttempt(reactionMs: Int) {
+    suspend fun updateRecordingSettings(transform: (RecordingSettings) -> RecordingSettings) {
         context.turboDataStore.edit { prefs ->
-            val current = prefs[Keys.ARENA_STATS_JSON]?.let {
-                runCatching { json.decodeFromString<ArenaStats>(it) }.getOrNull()
-            } ?: ArenaStats()
-            val updatedRecent = (listOf(reactionMs) + current.recentReactionMs).take(5)
-            val updatedBest = current.bestReactionMs?.let { minOf(it, reactionMs) } ?: reactionMs
-            prefs[Keys.ARENA_STATS_JSON] = json.encodeToString(
-                current.copy(
-                    bestReactionMs = updatedBest,
-                    recentReactionMs = updatedRecent
-                )
-            )
-        }
-    }
-
-    suspend fun updatePeakTouchHz(hz: Int) {
-        if (hz <= 0) return
-        context.turboDataStore.edit { prefs ->
-            val current = prefs[Keys.ARENA_STATS_JSON]?.let {
-                runCatching { json.decodeFromString<ArenaStats>(it) }.getOrNull()
-            } ?: ArenaStats()
-            if (hz > current.peakTouchHz) {
-                prefs[Keys.ARENA_STATS_JSON] = json.encodeToString(
-                    current.copy(peakTouchHz = hz)
-                )
-            }
-        }
-    }
-
-    suspend fun clearArenaStats() {
-        context.turboDataStore.edit { prefs ->
-            prefs[Keys.ARENA_STATS_JSON] = json.encodeToString(ArenaStats())
+            val current = prefs[Keys.RECORDING_SETTINGS_JSON]?.let {
+                runCatching { json.decodeFromString<RecordingSettings>(it) }.getOrNull()
+            } ?: RecordingSettings()
+            prefs[Keys.RECORDING_SETTINGS_JSON] = json.encodeToString(transform(current))
         }
     }
 
     private fun decodeProfiles(raw: String?): Map<String, GameProfile> {
         if (raw.isNullOrBlank()) return emptyMap()
         return runCatching { json.decodeFromString<Map<String, GameProfile>>(raw) }.getOrDefault(emptyMap())
+    }
+
+    companion object {
+        const val MAX_SIDEBAR_QUICK_APPS = 20
     }
 }
